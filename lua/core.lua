@@ -1,12 +1,17 @@
 -- Lobby Recreate
 -- Leaves the current lobby, hosts a new one with the same heist and settings,
 -- then sends a lobby invite to everyone who was in the old one.
--- Works as host or as client (as client, you become the host of the new lobby).
+-- Works as host or as client (as client, you become the host of the new lobby),
+-- from the pre-game lobby or from the first day's briefing screen.
 -- Nobody else needs the mod; they just accept the invite.
 
+-- Loading a level reloads every Lua script; only Global survives. The roster lives
+-- there so players seen in the lobby are still known on the briefing screen.
+Global.lobby_recreate_roster = Global.lobby_recreate_roster or {}
+
 LobbyRecreate = LobbyRecreate or {
-	roster = {}, -- [user_id] = { user_id = ..., name = ..., lobby = lobby id string }, players seen per lobby
-	state = nil -- nil | "leaving" | "creating" | "inviting"
+	roster = Global.lobby_recreate_roster, -- [user_id] = { user_id = ..., name = ..., lobby = lobby id string }, players seen per lobby
+	state = nil -- nil | "leaving" | "creating" | "inviting" | "pending" (quit from the briefing, waiting for the main menu)
 }
 
 local LR = LobbyRecreate
@@ -15,6 +20,16 @@ local LEAVE_DELAY = 1 -- lets the "recreating" chat message go out before we lea
 local LEAVE_TIMEOUT = 8 -- a stuck peer can stop the old session from closing, force it after this
 local CREATE_TIMEOUT = 20
 local INVITE_DELAY = 1.5 -- lets Steam publish the new lobby before invites go out
+local MENU_SETTLE = 2 -- after quitting from the briefing screen, let the main menu finish loading
+local PENDING_TIMEOUT = 90 -- give up on a recreate started from the briefing screen after this
+
+local LOBBY_STATE = "menu_main"
+local BRIEFING_STATE = "ingame_waiting_for_players"
+
+-- A recreate started on the briefing screen survives the trip back to the main menu here
+if Global.lobby_recreate_pending then
+	LR.state = LR.state or "pending"
+end
 
 function LR:log(msg)
 	log(TAG .. tostring(msg))
@@ -33,8 +48,19 @@ end
 function LR:_fail(msg)
 	self:log("FAILED: " .. tostring(msg))
 	self.state = nil
+	Global.lobby_recreate_pending = nil
 	DelayedCalls:Remove("LobbyRecreate_create_timeout")
 	self:popup(msg)
+end
+
+function LR:_state_name()
+	return game_state_machine and game_state_machine:current_state_name()
+end
+
+function LR:_first_day()
+	local stage = managers.job and managers.job.current_stage and managers.job:current_stage()
+
+	return not stage or stage <= 1
 end
 
 function LR:_can_recreate()
@@ -42,8 +68,14 @@ function LR:_can_recreate()
 		return false, "Already recreating the lobby, hang on a sec."
 	end
 
-	if not game_state_machine or game_state_machine:current_state_name() ~= "menu_main" then
-		return false, "This only works in the lobby before the heist starts (not in a heist or between days)."
+	local state = self:_state_name()
+
+	if state ~= LOBBY_STATE and state ~= BRIEFING_STATE then
+		return false, "This only works in the lobby or on the briefing screen, not during a heist."
+	end
+
+	if state == BRIEFING_STATE and not self:_first_day() then
+		return false, "This would restart the job from day 1, so it only works on the first day's briefing."
 	end
 
 	local session = managers.network and managers.network:session()
@@ -65,6 +97,13 @@ function LR:_can_recreate()
 	end
 
 	return true
+end
+
+-- Whether the menu button is shown: the same checks as the action itself
+function LR:button_visible()
+	local ok, can = pcall(self._can_recreate, self)
+
+	return ok and can and true or false
 end
 
 function LR:_current_lobby_id()
@@ -120,10 +159,14 @@ function LR:_read_host_settings()
 	end
 
 	local permission = tweak_data:index_to_permission(tonumber(data.permission))
+	local drop_in = tonumber(data.drop_in)
 
 	return {
 		permission = permission,
-		drop_in_option = tonumber(data.drop_in),
+		drop_in_option = drop_in,
+		-- The game's drop-in menu sets both; copying only one makes the lobby
+		-- advertise drop-in while turning joiners away, or the reverse
+		drop_in_allowed = drop_in and drop_in ~= 0 or nil,
 		kick_option = tonumber(data.kick_option),
 		job_plan = tonumber(data.job_plan)
 	}
@@ -165,6 +208,10 @@ function LR:request()
 		text = "Leave " .. self:_host_name() .. "'s lobby and host a fresh one with the same heist and settings? You will be the host of the new lobby."
 	end
 
+	if self:_in_briefing() then
+		text = text .. "\n\nYou'll go back to the main menu first, then the new lobby opens on its own."
+	end
+
 	if #list > 0 then
 		local names = {}
 
@@ -197,6 +244,10 @@ function LR:request()
 	}, true)
 end
 
+function LR:_in_briefing()
+	return self:_state_name() == BRIEFING_STATE
+end
+
 function LR:_start(list)
 	local ok, reason = self:_can_recreate()
 
@@ -207,6 +258,7 @@ function LR:_start(list)
 	end
 
 	local is_host = managers.network:session():is_host()
+	local from_briefing = self:_in_briefing()
 
 	self.state = "leaving"
 	self._invites = list
@@ -219,7 +271,7 @@ function LR:_start(list)
 	}
 	self._host_settings = not is_host and self:_read_host_settings() or nil
 
-	self:log("Recreating lobby as " .. (is_host and "host" or "client") .. ", job=" .. tostring(self._job.job_id) .. ", invites=" .. #list)
+	self:log("Recreating lobby as " .. (is_host and "host" or "client") .. (from_briefing and " from the briefing" or "") .. ", job=" .. tostring(self._job.job_id) .. ", invites=" .. #list)
 
 	-- Plain chat message, so players without the mod know what's happening
 	local announcement = is_host and "Recreating the lobby to fix connection issues, accept my invite in a few seconds!" or "Making a new lobby to fix connection issues, I'll host it. Accept my invite in a few seconds!"
@@ -228,13 +280,86 @@ function LR:_start(list)
 		managers.chat:send_message(ChatManager.GAME, nil, announcement)
 	end)
 
+	if from_briefing then
+		-- Quitting the level reloads all Lua, so the rest of the job goes through Global
+		Global.lobby_recreate_pending = {
+			invites = list,
+			job = self._job,
+			host_settings = self._host_settings,
+			t = os.time()
+		}
+
+		DelayedCalls:Add("LobbyRecreate_leave", LEAVE_DELAY, function()
+			LR:_quit_level()
+		end)
+
+		return
+	end
+
 	DelayedCalls:Add("LobbyRecreate_leave", LEAVE_DELAY, function()
 		LR:_leave()
 	end)
 end
 
+-- Briefing screen: same path as Escape > Quit to main menu
+function LR:_quit_level()
+	if not self:_in_briefing() or not managers.network:session() then
+		self.state = nil
+		Global.lobby_recreate_pending = nil
+		self:log("Left the briefing before we could quit, cancelled")
+
+		return
+	end
+
+	local ok, err = pcall(function()
+		MenuCallbackHandler:_dialog_end_game_yes()
+	end)
+
+	if not ok then
+		self:_fail("Couldn't quit to the main menu: " .. tostring(err))
+	end
+end
+
+-- Back in the main menu after quitting from the briefing: pick the recreate up again
+function LR:_update_pending()
+	local pending = Global.lobby_recreate_pending
+
+	if not pending or self.state ~= "pending" then
+		return
+	end
+
+	if os.time() - (pending.t or 0) > PENDING_TIMEOUT then
+		self:_fail("The main menu took too long to load. Pick the heist from Crime.net again and invite people manually.")
+
+		return
+	end
+
+	if self:_state_name() ~= LOBBY_STATE or not managers.network or managers.network:session() or not managers.network.matchmake then
+		self._menu_ready_t = nil
+
+		return
+	end
+
+	local now = Application:time()
+
+	self._menu_ready_t = self._menu_ready_t or now
+
+	if now - self._menu_ready_t < MENU_SETTLE then
+		return
+	end
+
+	Global.lobby_recreate_pending = nil
+	self._invites = pending.invites
+	self._job = pending.job
+	self._host_settings = pending.host_settings
+	self._menu_ready_t = nil
+
+	self:log("Back in the main menu, hosting the new lobby")
+	self:_create()
+end
+
 function LR:_leave()
-	if not game_state_machine or game_state_machine:current_state_name() ~= "menu_main" or not managers.network:session() then
+	if self:_state_name() ~= LOBBY_STATE or not managers.network:session() then
 		self.state = nil
 		self:log("Lobby changed before we could leave, cancelled")
 
@@ -374,7 +499,7 @@ function LR:_send_invites()
 			table.insert(failed, p.name)
 		end
 
-		-- Keep them in the roster so pressing the key again re-invites them too
+		-- Keep them in the roster so recreating again re-invites them too
 		self.roster[tostring(p.user_id)] = { user_id = p.user_id, name = p.name, lobby = tostring(lobby_id) }
 	end
 
@@ -394,13 +519,128 @@ function LR:_send_invites()
 	end
 end
 
+-- Menu button ---------------------------------------------------------------
+-- "Recreate Lobby" goes right above "Leave this lobby" in the lobby menu and right
+-- above "Quit to main menu" in the Escape menu, where it is only shown on the first
+-- day's briefing screen. The game's menus come from XML we can't read, so the anchor
+-- item is found by its name, text id or callback.
+
+local BUTTON_NAME = "lobby_recreate_btn"
+
+-- Checked in order; the first item that matches gets the button above it
+local ANCHORS = {
+	lobby = { "leave" },
+	pause = { "end_game", "quit", "leave" }
+}
+
+local function item_text(item)
+	local params = item:parameters() or {}
+
+	return (tostring(params.name or "") .. " " .. tostring(params.text_id or "") .. " " .. tostring(params.callback or "")):lower()
+end
+
+local function add_button(node, node_name)
+	local patterns = ANCHORS[node_name]
+
+	if not patterns or not node._items then
+		return
+	end
+
+	local position
+
+	for _, item in ipairs(node._items) do
+		if item:name() == BUTTON_NAME then
+			return
+		end
+	end
+
+	for _, pattern in ipairs(patterns) do
+		for index, item in ipairs(node._items) do
+			if item_text(item):find(pattern, 1, true) then
+				position = index
+
+				break
+			end
+		end
+
+		if position then
+			break
+		end
+	end
+
+	if not position then
+		local names = {}
+
+		for _, item in ipairs(node._items) do
+			table.insert(names, item_text(item))
+		end
+
+		LR:log("No leave/quit item on node " .. node_name .. ", button added at the end. Items: " .. table.concat(names, " | "))
+
+		position = #node._items + 1
+	end
+
+	local item = node:create_item({ type = "CoreMenuItem.Item" }, {
+		name = BUTTON_NAME,
+		text_id = "lobby_recreate_menu",
+		help_id = "lobby_recreate_menu_desc",
+		callback = "lobby_recreate_pressed"
+	})
+
+	-- Only shown when it can be used; checked each time the menu is drawn
+	item.visible = function()
+		return LR:button_visible()
+	end
+
+	item.dirty_callback = callback(node, node, "item_dirty")
+
+	if node.callback_handler then
+		item:set_callback_handler(node.callback_handler)
+	end
+
+	table.insert(node._items, position, item)
+
+	LR:log("Added the menu button to node " .. node_name .. " at position " .. position)
+end
+
+-- Hooks ---------------------------------------------------------------------
+
 if RequiredScript == "lib/managers/menumanager" then
+	function MenuCallbackHandler:lobby_recreate_pressed()
+		LR:request()
+	end
+
+	Hooks:Add("LocalizationManagerPostInit", "LobbyRecreate_loc", function(loc)
+		loc:add_localized_strings({
+			lobby_recreate_menu = "Recreate Lobby",
+			lobby_recreate_menu_desc = "Host a fresh lobby with the same heist and settings, and invite everyone from this one."
+		})
+	end)
+
+	Hooks:Add("MenuManagerBuildCustomMenus", "LobbyRecreate_menu_button", function(menu_manager, nodes)
+		for node_name, node in pairs(nodes) do
+			if ANCHORS[node_name] then
+				local ok, err = pcall(add_button, node, node_name)
+
+				if not ok then
+					LR:log("Menu button on node " .. tostring(node_name) .. ": " .. tostring(err))
+				end
+			end
+		end
+	end)
+
+	Hooks:Add("MenuUpdate", "LobbyRecreate_MenuUpdate", function(t, dt)
+		LR:_update_pending()
+	end)
+
 	Hooks:PostHook(MenuManager, "created_lobby", "LobbyRecreate_created_lobby", function(self)
 		if LR.state == "creating" then
 			LR:_on_new_lobby()
 		else
 			-- A lobby you hosted normally, start a fresh roster
-			LR.roster = {}
+			for key in pairs(LR.roster) do
+				LR.roster[key] = nil
+			end
 		end
 	end)
 elseif RequiredScript == "lib/network/base/basenetworksession" then

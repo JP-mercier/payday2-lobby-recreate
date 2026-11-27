@@ -1,8 +1,8 @@
 {
 	"name": "Lobby Recreate",
-	"description": "Press the keybind in the lobby, as host or client, to leave it, host a new one with the same heist and settings, and auto-invite everyone who was in it.",
+	"description": "Adds a Recreate Lobby button to the lobby menu and to the Escape menu on the first day's briefing screen. As host or client, it leaves the lobby, hosts a new one with the same heist and settings, and invites everyone who was in it. Optional keybind.",
 	"author": "jpmercier",
-	"version": "1.1",
+	"version": "1.2",
 	"hooks": [
 		{
 			"hook_id": "lib/managers/menumanager",
@@ -20,7 +20,7 @@
 			"description": "Leave this lobby, host a fresh one with the same settings and invite everyone from it.",
 			"script_path": "lua/keybind.lua",
 			"run_in_menu": true,
-			"run_in_game": false,
+			"run_in_game": true,
 			"localized": false
 		}
 	]
